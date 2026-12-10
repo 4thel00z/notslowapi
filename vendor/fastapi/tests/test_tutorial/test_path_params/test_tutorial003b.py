@@ -3,7 +3,7 @@ import asyncio
 from inline_snapshot import snapshot
 from notslowapi.testclient import TestClient
 
-from docs_src.path_params.tutorial003b_py310 import app, read_users2
+from docs_src.path_params.tutorial003b import app, read_users2
 
 client = TestClient(app)
 

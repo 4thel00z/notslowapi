@@ -15,6 +15,7 @@ from collections.abc import (
 from contextlib import AsyncExitStack, contextmanager
 from copy import copy, deepcopy
 from dataclasses import dataclass
+from functools import partial
 from typing import (
     Annotated,
     Any,
@@ -26,6 +27,7 @@ from typing import (
     get_origin,
 )
 
+from anyio import CancelScope
 from notslowapi import params
 from notslowapi._compat import (
     ModelField,
@@ -36,6 +38,7 @@ from notslowapi._compat import (
     evaluate_forwardref,
     field_annotation_is_scalar,
     field_annotation_is_scalar_sequence,
+    field_annotation_is_sequence,
     get_cached_model_fields,
     get_missing_field_error,
     is_bytes_or_nonable_bytes_annotation,
@@ -50,6 +53,9 @@ from notslowapi._compat import (
 )
 from notslowapi.background import BackgroundTasks
 from notslowapi.concurrency import (
+    _asynccontextmanager_with_shielded_exit,
+    _contextmanager_with_concurrency_limit,
+    _DependencyConcurrency,
     asynccontextmanager,
     contextmanager_in_threadpool,
 )
@@ -83,11 +89,25 @@ from notslowapi.starlette.datastructures import (
 from notslowapi.starlette.requests import HTTPConnection, Request
 from notslowapi.starlette.responses import Response
 from notslowapi.starlette.websockets import WebSocket
-from notslowapi.types import DependencyCacheKey
+from notslowapi.types import DependencyCacheKey, UnionType
 from notslowapi.utils import create_model_field, get_path_param_names
-from pydantic import BaseModel
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    BeforeValidator,
+    ConfigDict,
+    GetJsonSchemaHandler,
+    GetPydanticSchema,
+    Json,
+    Tag,
+)
 from pydantic.fields import FieldInfo
+from pydantic_core import CoreSchema
 from typing_inspection.typing_objects import is_typealiastype
+
+_FASTAPI_SCOPE_KEY = "notslowapi"
+_LIFESPAN_DEPENDENCIES_KEY = "lifespan_dependencies"
 
 multipart_not_installed_error = (
     'Form data requires "python-multipart" to be installed. \n'
@@ -117,17 +137,14 @@ def ensure_multipart_is_installed() -> None:
         try:
             # __version__ is available in both multiparts, and can be mocked
             from multipart import (  # type: ignore[no-redef,import-untyped]
-                __version__,
+                __version__,  # noqa: F401
             )
 
-            assert __version__
             try:
                 # parse_options_header is only available in the right multipart
                 from multipart.multipart import (  # type: ignore[import-untyped]
-                    parse_options_header,
+                    parse_options_header,  # noqa: F401
                 )
-
-                assert parse_options_header
             except ImportError:
                 logger.error(multipart_incorrect_install_error)
                 raise RuntimeError(multipart_incorrect_install_error) from None
@@ -147,6 +164,7 @@ def get_parameterless_sub_dependant(*, depends: params.Depends, path: str) -> De
         path=path,
         call=depends.dependency,
         scope=depends.scope,
+        concurrency=depends._concurrency,
         own_oauth_scopes=own_oauth_scopes,
     )
 
@@ -161,16 +179,33 @@ def _get_flat_body_params(dependant: Dependant) -> list[ModelField]:
     return body_params
 
 
-def _get_flat_fields_from_params(fields: list[ModelField]) -> list[ModelField]:
-    if not fields:
-        return fields
-    first_field = fields[0]
-    if len(fields) == 1 and lenient_issubclass(
-        first_field.field_info.annotation, BaseModel
-    ):
-        fields_to_extract = get_cached_model_fields(first_field.field_info.annotation)
-        return fields_to_extract
-    return fields
+def _get_model_type(annotation: Any) -> type[BaseModel] | None:
+    if get_origin(annotation) in (Union, UnionType):
+        args = get_args(annotation)
+        if len(args) == 2 and type(None) in args:
+            annotation = next(arg for arg in args if arg is not type(None))
+    if lenient_issubclass(annotation, BaseModel):
+        return annotation
+    return None
+
+
+def _get_param_model(field: ModelField) -> type[BaseModel] | None:
+    annotation = field.field_info.annotation
+    if isinstance(field.field_info, (params.Query, params.Header, params.Cookie)):
+        annotation = _get_model_type(annotation)
+    if lenient_issubclass(annotation, BaseModel) and not _is_json_field(field):
+        return annotation
+    return None
+
+
+def _get_flat_fields_from_params(fields: Sequence[ModelField]) -> list[ModelField]:
+    flat_fields: list[ModelField] = []
+    for field in fields:
+        if (model := _get_param_model(field)) is not None:
+            flat_fields.extend(get_cached_model_fields(model))
+        else:
+            flat_fields.append(field)
+    return flat_fields
 
 
 def get_flat_params(dependant: Dependant) -> list[ModelField]:
@@ -283,7 +318,8 @@ def get_dependant(
     own_oauth_scopes: list[str] | None = None,
     parent_oauth_scopes: list[str] | None = None,
     use_cache: bool = True,
-    scope: Literal["function", "request"] | None = None,
+    scope: Literal["function", "request", "lifespan"] | None = None,
+    concurrency: _DependencyConcurrency | None = None,
 ) -> Dependant:
     dependant = Dependant(
         call=call,
@@ -291,6 +327,7 @@ def get_dependant(
         path=path,
         use_cache=use_cache,
         scope=scope,
+        concurrency=concurrency,
         own_oauth_scopes=own_oauth_scopes,
         parent_oauth_scopes=parent_oauth_scopes,
     )
@@ -299,13 +336,20 @@ def get_dependant(
     endpoint_signature = get_typed_signature(call)
     signature_params = endpoint_signature.parameters
     for param_name, param in signature_params.items():
-        is_path_param = param_name in path_param_names
         param_details = analyze_param(
             param_name=param_name,
             annotation=param.annotation,
             value=param.default,
-            is_path_param=is_path_param,
+            path_param_names=path_param_names,
         )
+        if scope == "lifespan" and (
+            param_details.depends is None or param_details.depends.scope != "lifespan"
+        ):
+            call_name = getattr(call, "__name__", type(call).__name__)
+            raise DependencyScopeError(
+                f'Lifespan dependency "{call_name}" requires "{param_name}" to be '
+                'a dependency with scope="lifespan".'
+            )
         if param_details.depends is not None:
             assert param_details.depends.dependency
             if (
@@ -334,6 +378,7 @@ def get_dependant(
                 parent_oauth_scopes=current_scopes,
                 use_cache=param_details.depends.use_cache,
                 scope=param_details.depends.scope,
+                concurrency=param_details.depends._concurrency,
             )
             dependant.dependencies.append(sub_dependant)
             continue
@@ -390,8 +435,9 @@ def analyze_param(
     param_name: str,
     annotation: Any,
     value: Any,
-    is_path_param: bool,
+    path_param_names: set[str],
 ) -> ParamDetails:
+    is_path_param = param_name in path_param_names
     field_info = None
     depends = None
     type_annotation: Any = Any
@@ -510,6 +556,17 @@ def analyze_param(
             field_info = params.Body(annotation=use_annotation, default=default_value)
         else:
             field_info = params.Query(annotation=use_annotation, default=default_value)
+        if get_origin(use_annotation) is Annotated:
+            inferred_default = field_info.default
+            field_info = copy_field_info(
+                field_info=field_info,
+                annotation=use_annotation,
+            )
+            field_info.default = inferred_default
+            if is_path_param:
+                # A default factory can apply when this endpoint is used without the
+                # path parameter, but path parameters must always be required.
+                field_info.default_factory = None
 
     field = None
     # It's a field_info, not a dependency
@@ -528,6 +585,23 @@ def analyze_param(
         use_annotation_from_field_info = use_annotation
         if isinstance(field_info, params.Form):
             ensure_multipart_is_installed()
+            if _get_form_union_models(field_info.annotation):
+                field_info.annotation = _add_form_union_validators(
+                    field_info.annotation
+                )
+        validation_alias = field_info.validation_alias
+        if (
+            isinstance(field_info, params.Path)
+            and isinstance(validation_alias, AliasChoices)
+            and all(isinstance(choice, str) for choice in validation_alias.choices)
+        ):
+            for choice in cast(list[str], validation_alias.choices):
+                if choice in path_param_names:
+                    # Resolve the route name for both validation and OpenAPI without
+                    # changing metadata shared with other routes.
+                    field_info = copy(field_info)
+                    field_info.validation_alias = choice
+                    break
         if not field_info.alias and getattr(field_info, "convert_underscores", None):
             alias = param_name.replace("_", "-")
         else:
@@ -548,7 +622,7 @@ def analyze_param(
             assert (
                 is_scalar_field(field)
                 or field_annotation_is_scalar_sequence(field.field_info.annotation)
-                or lenient_issubclass(field.field_info.annotation, BaseModel)
+                or _get_model_type(field.field_info.annotation) is not None
             ), f"Query parameter {param_name!r} must be one of the supported types"
 
     return ParamDetails(type_annotation=type_annotation, depends=depends, field=field)
@@ -571,13 +645,36 @@ def add_param_to_fields(*, field: ModelField, dependant: Dependant) -> None:
 
 
 async def _solve_generator(
-    *, dependant: Dependant, stack: AsyncExitStack, sub_values: dict[str, Any]
+    *,
+    dependant: Dependant,
+    stack: AsyncExitStack,
+    sub_values: dict[str, Any],
+    request: Request | WebSocket | None,
 ) -> Any:
     assert dependant.call
     if _is_async_gen_callable(dependant.call):
         cm = asynccontextmanager(dependant.call)(**sub_values)
+        if request is not None:
+            cleanup_scopes: dict[AsyncExitStack, CancelScope] = (
+                request.scope.setdefault("fastapi_async_cleanup_scopes", {})
+            )
+            request_stack = cast(AsyncExitStack, request.scope["fastapi_inner_astack"])
+            cleanup_scope = cleanup_scopes.get(request_stack)
+            if cleanup_scope is None:
+                # The request stack outlives both dependency scopes. Enter this
+                # before the first async generator so it encloses their own scopes.
+                cleanup_scope = request_stack.enter_context(CancelScope())
+                cleanup_scopes[request_stack] = cleanup_scope
+                request_stack.callback(cleanup_scopes.pop, request_stack)
+        else:
+            cleanup_scope = stack.enter_context(CancelScope())
+        cm = _asynccontextmanager_with_shielded_exit(cm, cleanup_scope)
     elif _is_gen_callable(dependant.call):
         cm = contextmanager_in_threadpool(contextmanager(dependant.call)(**sub_values))
+    if dependant.concurrency is not None:
+        cm = _contextmanager_with_concurrency_limit(
+            cm, dependant.concurrency.get_semaphore()
+        )
     return await stack.enter_async_context(cm)
 
 
@@ -601,15 +698,13 @@ class SolvedDependency:
 
 async def solve_dependencies(
     *,
-    request: Request | WebSocket,
+    request: Request | WebSocket | None,
     dependant: Dependant,
-    body: dict[str, Any] | FormData | bytes | None = None,
+    body: Any = Undefined,
     background_tasks: StarletteBackgroundTasks | None = None,
     response: Response | None = None,
     dependency_overrides_provider: Any | None = None,
     dependency_cache: dict[DependencyCacheKey, Any] | None = None,
-    # TODO: remove this parameter later, no longer used, not removing it yet as some
-    # people might be monkey patching this function (although that's not supported)
     async_exit_stack: AsyncExitStack,
     embed_body_fields: bool,
     _uses_scopes_cache: _UsesScopesCache | None = None,
@@ -628,6 +723,22 @@ async def solve_dependencies(
         else None
     )
     for sub_dependant in dependant.dependencies:
+        sub_dependant_cache_key = dependant_cache_key(sub_dependant)
+        if sub_dependant.scope == "lifespan" and request is not None:
+            fastapi_state = request.scope.get("state", {}).get(_FASTAPI_SCOPE_KEY, {})
+            owner, cache = fastapi_state.get(_LIFESPAN_DEPENDENCIES_KEY, (None, {}))
+            if (
+                owner is not request.scope.get("app")
+                or sub_dependant_cache_key not in cache
+            ):
+                raise DependencyScopeError(
+                    f"Lifespan dependency {sub_dependant.call!r} was not initialized. "
+                    "Register it before startup and run the application's lifespan. "
+                    "In tests, use TestClient as a context manager."
+                )
+            if sub_dependant.name is not None:
+                values[sub_dependant.name] = cache[sub_dependant_cache_key]
+            continue
         call = cast(AnyCallable, sub_dependant.call)
         use_sub_dependant = sub_dependant
         if overrides:
@@ -639,9 +750,10 @@ async def solve_dependencies(
                 name=sub_dependant.name,
                 parent_oauth_scopes=_get_oauth_scopes(dependant=sub_dependant),
                 scope=sub_dependant.scope,
+                concurrency=sub_dependant.concurrency,
             )
 
-        if not overrides and dependant_is_leaf(sub_dependant):
+        if not overrides and request is not None and plain_leaf(sub_dependant):
             sub_plan = dependant_param_plan(sub_dependant)
             if sub_plan.specs:
                 sub_values, sub_errors = extract_params(
@@ -654,7 +766,7 @@ async def solve_dependencies(
                     continue
             else:
                 sub_values = {}
-        elif not overrides and dependant_is_simple(sub_dependant):
+        elif not overrides and request is not None and plain_simple(sub_dependant):
             errors_before = len(errors)
             sub_values = await solve_simple(
                 sub_dependant, request, dependency_cache, errors
@@ -678,44 +790,36 @@ async def solve_dependencies(
             if solved_result.errors:
                 errors.extend(solved_result.errors)
                 continue
+            if request is None and sub_dependant.scope != "lifespan":
+                # Its children may need startup, but this dependency runs during a request.
+                continue
             sub_values = solved_result.values
-        sub_dependant_cache_key = dependant_cache_key(sub_dependant)
         if sub_dependant.use_cache and sub_dependant_cache_key in dependency_cache:
             solved = dependency_cache[sub_dependant_cache_key]
         else:
             is_generator, is_coroutine = dependant_call_kinds(use_sub_dependant)
             if is_generator:
-                use_astack = request.scope.get(
-                    "fastapi_function_astack"
-                    if sub_dependant.scope == "function"
-                    else "fastapi_inner_astack"
-                )
-                if not isinstance(use_astack, AsyncExitStack):
-                    raise RuntimeError(
-                        "dependency with yield needs an exit stack in the request scope"
-                    )
                 solved = await _solve_generator(
+                    request=request,
                     dependant=use_sub_dependant,
-                    stack=use_astack,
+                    stack=generator_stack(request, sub_dependant, async_exit_stack),
                     sub_values=sub_values,
                 )
-            elif is_coroutine:
-                solved = await call(**sub_values)
             else:
-                solved = await run_in_threadpool(call, **sub_values)
+                solved = await call_dependency(
+                    call, use_sub_dependant.concurrency, is_coroutine, sub_values
+                )
         if sub_dependant.name is not None:
             values[sub_dependant.name] = solved
         if sub_dependant_cache_key not in dependency_cache:
             dependency_cache[sub_dependant_cache_key] = solved
-    plan = dependant_param_plan(dependant)
-    if plan.specs:
-        param_values, param_errors = extract_params(
-            plan.specs,
-            request.scope,
-            request.cookies if plan.needs_cookies else None,
+    if request is None:
+        return SolvedDependency(
+            values, errors, background_tasks, response, dependency_cache
         )
-        values.update(param_values)
-        errors.extend(param_errors)
+    param_values, param_errors = solve_params(dependant, request)
+    values.update(param_values)
+    errors.extend(param_errors)
     if dependant.body_params:
         (
             body_values,
@@ -749,6 +853,88 @@ async def solve_dependencies(
         background_tasks=background_tasks,
         response=response,
         dependency_cache=dependency_cache,
+    )
+
+
+def plain_leaf(dependant: Dependant) -> bool:
+    return dependant_is_leaf(dependant) and dependant_param_plan(dependant).plain
+
+
+def plain_simple(dependant: Dependant) -> bool:
+    """dependant_is_simple with every parameter in the subtree plain, computed once."""
+    plain = dependant.plain_tree
+    if plain is None:
+        plain = dependant.plain_tree = (
+            dependant_is_simple(dependant)
+            and dependant_param_plan(dependant).plain
+            and all(plain_simple(sub) for sub in dependant.dependencies)
+        )
+    return plain
+
+
+def generator_stack(
+    request: Request | WebSocket | None,
+    dependant: Dependant,
+    async_exit_stack: AsyncExitStack,
+) -> AsyncExitStack:
+    if request is None:
+        return async_exit_stack
+    stack = request.scope.get(
+        "fastapi_function_astack"
+        if dependant.scope == "function"
+        else "fastapi_inner_astack"
+    )
+    if not isinstance(stack, AsyncExitStack):
+        raise RuntimeError(
+            "dependency with yield needs an exit stack in the request scope"
+        )
+    return stack
+
+
+async def call_dependency(
+    call: AnyCallable,
+    concurrency: _DependencyConcurrency | None,
+    is_coroutine: bool,
+    values: dict[str, Any],
+) -> Any:
+    if concurrency is not None:
+        async with concurrency.get_semaphore():
+            return await call_dependency(call, None, is_coroutine, values)
+    if is_coroutine:
+        return await call(**values)
+    return await run_in_threadpool(call, **values)
+
+
+def request_params(
+    dependant: Dependant, request: Request | WebSocket
+) -> tuple[dict[str, Any], list[Any]]:
+    values: dict[str, Any] = {}
+    errors: list[Any] = []
+    for fields, source in (
+        (dependant.path_params, request.path_params),
+        (dependant.query_params, request.query_params),
+        (dependant.header_params, request.headers),
+        (dependant.cookie_params, request.cookies),
+    ):
+        if not fields:
+            continue
+        source_values, source_errors = request_params_to_args(fields, source)
+        values.update(source_values)
+        errors.extend(source_errors)
+    return values, errors
+
+
+def solve_params(
+    dependant: Dependant, request: Request | WebSocket
+) -> tuple[dict[str, Any], list[Any]]:
+    """The dependant's path, query, header and cookie values and errors."""
+    plan = dependant_param_plan(dependant)
+    if not plan.plain:
+        return request_params(dependant, request)
+    if not plan.specs:
+        return {}, []
+    return extract_params(
+        plan.specs, request.scope, request.cookies if plan.needs_cookies else None
     )
 
 
@@ -793,17 +979,11 @@ async def solve_simple(
             call = cast(AnyCallable, sub_dependant.call)
             is_generator, is_coroutine = dependant_call_kinds(sub_dependant)
             if is_generator:
-                use_astack = request.scope.get(
-                    "fastapi_function_astack"
-                    if sub_dependant.scope == "function"
-                    else "fastapi_inner_astack"
-                )
-                if not isinstance(use_astack, AsyncExitStack):
-                    raise RuntimeError(
-                        "dependency with yield needs an exit stack in the request scope"
-                    )
                 solved = await _solve_generator(
-                    dependant=sub_dependant, stack=use_astack, sub_values=sub_values
+                    request=request,
+                    dependant=sub_dependant,
+                    stack=generator_stack(request, sub_dependant, AsyncExitStack()),
+                    sub_values=sub_values,
                 )
             elif is_coroutine:
                 solved = await call(**sub_values)
@@ -813,115 +993,165 @@ async def solve_simple(
             values[sub_dependant.name] = solved
         if sub_dependant_cache_key not in dependency_cache:
             dependency_cache[sub_dependant_cache_key] = solved
-    plan = dependant_param_plan(dependant)
-    if plan.specs:
-        param_values, param_errors = extract_params(
-            plan.specs,
-            request.scope,
-            request.cookies if plan.needs_cookies else None,
-        )
-        values.update(param_values)
-        errors.extend(param_errors)
+    param_values, param_errors = solve_params(dependant, request)
+    values.update(param_values)
+    errors.extend(param_errors)
     return values
 
 
 def _validate_value_with_model_field(
     *, field: ModelField, value: Any, values: dict[str, Any], loc: tuple[str, ...]
 ) -> tuple[Any, list[Any]]:
-    if value is None:
-        if field.required:
+    if value is Undefined:
+        if field.field_info.is_required():
             return None, [get_missing_field_error(loc=loc)]
-        else:
-            return field_default_value(field), []
+        value = deepcopy(field.default)
+        if not field.field_info.validate_default:
+            return value, []
     return field.validate(value, values, loc=loc)
 
 
+def _is_json_field(field: ModelField) -> bool:
+    return any(type(item) is Json for item in field.field_info.metadata)
+
+
+def _is_empty_file_input(value: Any) -> bool:
+    # Browsers send an empty filename and content when no file is selected.
+    return isinstance(value, UploadFile) and value.filename == "" and value.size == 0
+
+
 def _get_multidict_value(
-    field: ModelField, values: Mapping[str, Any], alias: str | None = None
+    field: ModelField, values: Mapping[str, Any], alias: str
 ) -> Any:
-    alias = alias or field.alias_for_validation
     if (
         field.is_sequence
         and not field.is_json
         and isinstance(values, (ImmutableMultiDict, Headers))
     ):
         value = values.getlist(alias)
+        if isinstance(values, FormData):
+            value = [item for item in value if not _is_empty_file_input(item)]
     else:
         value = values.get(alias, None)
     if (
         value is None
         or (field.is_sequence and len(value) == 0)
         or (
-            isinstance(value, str)
-            and not value
-            and isinstance(field.field_info, params.Form)
+            isinstance(values, FormData)
+            and (
+                (isinstance(value, str) and value == "") or _is_empty_file_input(value)
+            )
+        )
+        or (
+            field_annotation_is_sequence(field.field_info.annotation)
+            and len(value) == 0
         )
     ):
-        if field.required:
-            return None
-        return field_default_value(field)
+        # Apply defaults during validation, not while extracting request data.
+        return Undefined
     return value
 
 
-def request_params_to_model_arg(
-    field: ModelField,
-    received_params: Mapping[str, Any] | QueryParams | Headers,
-) -> tuple[dict[str, Any], list[Any]]:
-    fields_to_extract = get_cached_model_fields(field.field_info.annotation)
-    # If headers are in a Pydantic model, the way to disable convert_underscores
-    # would be with Header(convert_underscores=False) at the Pydantic model level
-    default_convert_underscores = getattr(field.field_info, "convert_underscores", True)
+def _get_multidict_extras(
+    received_params: Mapping[str, Any], processed_keys: set[str]
+) -> Iterator[tuple[str, Any]]:
+    if isinstance(received_params, ImmutableMultiDict):
+        # Unlike items(), multi_items() preserves duplicate query and form keys.
+        items = received_params.multi_items()
+    elif isinstance(received_params, Headers):
+        # Headers.items() already includes every occurrence of each header.
+        items = received_params.items()
+    else:
+        for key in received_params:
+            if key not in processed_keys:
+                yield key, received_params.get(key)
+        return
 
-    params_to_process: dict[str, Any] = {}
-    processed_keys = set()
-
-    for sub_field in fields_to_extract:
-        alias = None
-        if isinstance(received_params, Headers):
-            # Handle fields extracted from a Pydantic Model for a header, each field
-            # doesn't have a FieldInfo of type Header with the default convert_underscores=True
-            convert_underscores = getattr(
-                sub_field.field_info, "convert_underscores", default_convert_underscores
-            )
-            if convert_underscores:
-                alias = get_validation_alias(sub_field)
-                if alias == sub_field.name:
-                    alias = alias.replace("_", "-")
-        value = _get_multidict_value(sub_field, received_params, alias=alias)
-        if value is not None:
-            params_to_process[get_validation_alias(sub_field)] = value
-        processed_keys.add(alias or get_validation_alias(sub_field))
-        # For headers with convert_underscores=True, mark both the converted
-        # header name and the original field alias as processed to avoid
-        # accepting the original alias as an extra header.
-        processed_keys.add(get_validation_alias(sub_field))
-
-    for key in received_params.keys():
+    # Group repeated values once instead of scanning all entries for every key.
+    grouped: dict[str, list[Any]] = {}
+    for key, value in items:
         if key not in processed_keys:
-            if isinstance(received_params, (ImmutableMultiDict, Headers)):
-                value = received_params.getlist(key)
-                if isinstance(value, list) and (len(value) == 1):
-                    params_to_process[key] = value[0]
-                else:
-                    params_to_process[key] = value
-            else:
-                params_to_process[key] = received_params.get(key)
+            grouped.setdefault(key, []).append(value)
+    for key, values in grouped.items():
+        yield key, values[0] if len(values) == 1 else values
 
-    field_info = field.field_info
+
+def _request_param_model_to_args(
+    model_field: ModelField,
+    model: type[BaseModel],
+    received_params: Mapping[str, Any],
+) -> tuple[Any, list[Any]]:
+    fields_to_extract = get_cached_model_fields(model)
+    default_convert_underscores = getattr(
+        model_field.field_info, "convert_underscores", True
+    )
+    params_to_process: dict[str, Any] = {}
+    header_aliases: dict[str, str] = {}
+
+    processed_keys = set()
+    own_names: set[str] = set()
+
+    for field in fields_to_extract:
+        convert_underscores = isinstance(received_params, Headers) and getattr(
+            field.field_info, "convert_underscores", default_convert_underscores
+        )
+        aliases = _get_param_aliases(field, convert_underscores=convert_underscores)
+        own_names.update(
+            name.lower() if isinstance(received_params, Headers) else name
+            for _, name in aliases
+        )
+        alias, request_alias = next(
+            (pair for pair in aliases if pair[1] in received_params), aliases[0]
+        )
+        # Only reshape the selected alias. Unused choices can be extra fields
+        # or aliases used by other fields with different types.
+        value = _get_multidict_value(field, received_params, alias=request_alias)
+        if value is not Undefined:
+            params_to_process[alias] = value
+        if isinstance(received_params, Headers):
+            processed_keys.add(request_alias.lower())
+            for validation_alias, header_alias in aliases:
+                if validation_alias != header_alias:
+                    # Do not accept an unconverted field name as an extra header.
+                    processed_keys.add(validation_alias.lower())
+            if alias != request_alias:
+                header_aliases[field.name] = request_alias
+        else:
+            processed_keys.add(request_alias)
+
+    # Let each model apply its extra policy to all remaining inputs.
+    params_to_process.update(_get_multidict_extras(received_params, processed_keys))
+
+    field_info = model_field.field_info
     assert isinstance(field_info, params.Param), "Params must be subclasses of Param"
     loc: tuple[str, ...] = (field_info.in_.value,)
+    value = params_to_process
+    if field_info.annotation is not model and not (
+        own_names.intersection(received_params)
+        or (model.model_config.get("extra") in ("allow", "forbid") and value)
+    ):
+        value = Undefined
     v_, errors_ = _validate_value_with_model_field(
-        field=field, value=params_to_process, values={}, loc=loc
+        field=model_field, value=value, values={}, loc=loc
     )
-    return {field.name: v_}, errors_
+    if header_aliases and model.model_config.get("loc_by_alias", True):
+        # Report the header names without changing model aliases or schema.
+        for error in errors_:
+            error_loc = error["loc"]
+            if len(error_loc) > 1 and error_loc[1] in header_aliases:
+                error["loc"] = (
+                    error_loc[0],
+                    header_aliases[error_loc[1]],
+                    *error_loc[2:],
+                )
+    return v_, errors_
 
 
-ParamEntry = tuple[str, str, str, bool, bool, bool, bool, ModelField, Any]
-"""(name, alias, location, multi, is_sequence, required, is_model, field, lookup): one path,
+ParamEntry = tuple[str, str, str, bool, bool, bool, ModelField, Any]
+"""(name, alias, location, multi, is_sequence, required, field, lookup): one plain path,
 query, header or cookie parameter. multi: collect every value (a sequence field on a multidict
-source); is_model: the location's single pydantic-model field, extracted with
-request_params_to_model_arg; lookup: the alias as the raw scope stores it (latin-1 lower-case
-bytes for headers, the alias itself otherwise).
+source); lookup: the alias as the raw scope stores it (latin-1 lower-case bytes for headers,
+the alias itself otherwise).
 """
 
 QUERY_ITEMS_KEY = "notslowapi.query_items"
@@ -929,64 +1159,60 @@ QUERY_ITEMS_KEY = "notslowapi.query_items"
 
 @dataclass(frozen=True, slots=True)
 class ParamPlan:
-    """A dependant's parameter specs in the solver's order and the request sources they read."""
+    """A dependant's parameter specs in the solver's order and the request sources they read.
+
+    plain is False when a parameter needs request_params_to_args (a parameter model, alias
+    choices, name-or-alias lookup or validate_default); specs is then empty.
+    """
 
     specs: tuple[ParamEntry, ...]
+    plain: bool
     needs_path: bool
     needs_query: bool
     needs_headers: bool
     needs_cookies: bool
 
 
-def json_marked(field: ModelField) -> bool:
-    from pydantic import Json
-
-    return any(type(item) is Json for item in field.field_info.metadata)
+def plain_param(field: ModelField) -> bool:
+    if _get_param_model(field) is not None or field.field_info.validate_default:
+        return False
+    return _get_param_aliases(field) == [
+        (field.alias_for_validation, field.alias_for_validation)
+    ]
 
 
 def compile_param_plan(dependant: Dependant) -> ParamPlan:
     """One spec per path, query, header and cookie parameter, in the order the solver read them."""
-    specs: list[ParamEntry] = []
-    for fields, location, multidict in (
+    groups = (
         (dependant.path_params, "path", False),
         (dependant.query_params, "query", True),
         (dependant.header_params, "header", True),
         (dependant.cookie_params, "cookie", False),
-    ):
-        if len(fields) == 1 and fields[0].is_model:
-            field = fields[0]
-            specs.append(
-                (
-                    field.name,
-                    field.alias_for_validation,
-                    location,
-                    False,
-                    False,
-                    False,
-                    True,
-                    field,
-                    None,
-                )
+    )
+    plain = all(plain_param(field) for fields, _, _ in groups for field in fields)
+    specs = (
+        tuple(
+            (
+                field.name,
+                field.alias_for_validation,
+                field.param_location or location,
+                multidict and field.is_sequence and not field.is_json,
+                field.is_sequence,
+                field.field_info.is_required(),
+                field,
+                field.alias_for_validation.lower().encode("latin-1")
+                if location == "header"
+                else field.alias_for_validation,
             )
-            continue
-        for field in fields:
-            multi = multidict and field.is_sequence and not json_marked(field)
-            alias = field.alias_for_validation
-            specs.append(
-                (
-                    field.name,
-                    alias,
-                    field.param_location or location,
-                    multi,
-                    field.is_sequence,
-                    field.field_info.is_required(),
-                    False,
-                    field,
-                    alias.lower().encode("latin-1") if location == "header" else alias,
-                )
-            )
+            for fields, location, multidict in groups
+            for field in fields
+        )
+        if plain
+        else ()
+    )
     return ParamPlan(
-        tuple(specs),
+        specs,
+        plain,
         bool(dependant.path_params),
         bool(dependant.query_params),
         bool(dependant.header_params),
@@ -1006,8 +1232,8 @@ def compile_param_specs(dependant: Dependant) -> tuple[ParamEntry, ...] | None:
     """Specs for a dependant whose parameters are only plain path and query params.
 
     None when anything else takes part (dependencies, body, header or cookie params,
-    request/response/background/security params, a pydantic model as query params) so the
-    caller keeps solve_dependencies.
+    request/response/background/security params, a parameter that needs
+    request_params_to_args) so the caller keeps solve_dependencies.
     """
     if (
         dependant.dependencies
@@ -1023,7 +1249,7 @@ def compile_param_specs(dependant: Dependant) -> tuple[ParamEntry, ...] | None:
     ):
         return None
     plan = dependant_param_plan(dependant)
-    if any(spec[6] for spec in plan.specs):
+    if not plan.plain:
         return None
     return plan.specs
 
@@ -1055,7 +1281,7 @@ def extract_params(
     Path params come from scope["path_params"], query values from the query string parsed
     once per request (last value wins, every value for a multi spec, as QueryParams does),
     header values from the raw header list (first match, or every match for a multi spec,
-    as Headers does). Model-typed params still get the real QueryParams or Headers object.
+    as Headers does).
     """
     values: dict[str, Any] = {}
     errors: list[Any] = []
@@ -1068,23 +1294,9 @@ def extract_params(
         multi,
         is_sequence,
         required,
-        is_model,
         field,
         lookup,
     ) in specs:
-        if is_model:
-            if location == "path":
-                source: Any = scope.get("path_params") or {}
-            elif location == "query":
-                source = QueryParams.from_query_string(scope["query_string"])
-            elif location == "header":
-                source = Headers(scope=scope)  # type: ignore[arg-type]
-            else:
-                source = cookies if cookies is not None else {}
-            model_values, model_errors = request_params_to_model_arg(field, source)
-            values.update(model_values)
-            errors.extend(model_errors)
-            continue
         if location == "path":
             if path_params is None:
                 path_params = scope.get("path_params") or {}
@@ -1119,10 +1331,8 @@ def extract_params(
             if required:
                 errors.append(get_missing_field_error(loc=(location, alias)))
                 continue
-            value = field_default_value(field)
-            if value is None:
-                values[name] = None
-                continue
+            values[name] = field_default_value(field)
+            continue
         v_, errors_ = field.validate(value, values, loc=(location, alias))
         if errors_:
             errors.extend(errors_)
@@ -1189,7 +1399,7 @@ def compile_solve_plan(dependant: Dependant) -> SolvePlan | None:
     its params read at every occurrence, is called once when use_cache holds, and its
     first result fills the shared slot either way.
     """
-    if not dependant_is_simple(dependant) or tree_has_generator(dependant):
+    if not plain_simple(dependant) or tree_has_generator(dependant):
         return None
     counts: dict[DependencyCacheKey, int] = {}
     count_cache_keys(dependant, counts)
@@ -1282,29 +1492,26 @@ def request_params_to_args(
     received_params: Mapping[str, Any] | QueryParams | Headers,
 ) -> tuple[dict[str, Any], list[Any]]:
     values: dict[str, Any] = {}
-    errors: list[dict[str, Any]] = []
-
+    errors: list[Any] = []
     if not fields:
         return values, errors
-
-    first_field = fields[0]
-    if len(fields) == 1 and first_field.is_model:
-        return request_params_to_model_arg(first_field, received_params)
-
     for field in fields:
-        alias = field.alias_for_validation
-        value = _get_multidict_value(field, received_params, alias=alias)
-        location = field.param_location
-        if location is None:
-            raise TypeError("Params must be subclasses of Param")
-        loc = (location, alias)
-        if value is None:
-            if field.required:
-                errors.append(get_missing_field_error(loc=loc))
-            else:
-                values[field.name] = deepcopy(field.default)
-            continue
-        v_, errors_ = field.validate(value, values, loc=loc)
+        if (model := _get_param_model(field)) is not None:
+            v_, errors_ = _request_param_model_to_args(field, model, received_params)
+        else:
+            aliases = _get_param_aliases(field)
+            _, alias = next(
+                (pair for pair in aliases if pair[1] in received_params), aliases[0]
+            )
+            value = _get_multidict_value(field, received_params, alias=alias)
+            field_info = field.field_info
+            assert isinstance(field_info, params.Param), (
+                "Params must be subclasses of Param"
+            )
+            loc = (field_info.in_.value, alias)
+            v_, errors_ = _validate_value_with_model_field(
+                field=field, value=value, values=values, loc=loc
+            )
         if errors_:
             errors.extend(errors_)
         else:
@@ -1312,23 +1519,82 @@ def request_params_to_args(
     return values, errors
 
 
-def is_union_of_base_models(field_type: Any) -> bool:
-    """Check if field type is a Union where all members are BaseModel subclasses."""
-    from notslowapi.types import UnionType
-
-    origin = get_origin(field_type)
-
-    # Check if it's a Union type (covers both typing.Union and types.UnionType in Python 3.10+)
-    if origin is not Union and origin is not UnionType:
-        return False
-
-    union_args = get_args(field_type)
-
-    for arg in union_args:
+def _get_form_union_models(annotation: Any) -> list[type[BaseModel]]:
+    if get_origin(annotation) not in (Union, UnionType):
+        return []
+    models = []
+    for arg in get_args(annotation):
+        if arg is type(None):
+            continue
+        if get_origin(arg) is Annotated:
+            arg = get_args(arg)[0]
         if not lenient_issubclass(arg, BaseModel):
-            return False
+            return []
+        models.append(arg)
+    # A nullable single model uses the regular form model extraction.
+    return models if len(models) > 1 else []
 
-    return True
+
+def _add_form_union_validators(annotation: Any) -> Any:
+    choices: list[Any] = []
+    for choice in get_args(annotation):
+        if choice is type(None):
+            choices.append(choice)
+            continue
+        model = choice
+        metadata: Sequence[Any] = ()
+        if get_origin(choice) is Annotated:
+            model, *metadata = get_args(choice)
+        validator = BeforeValidator(partial(_normalize_form_model, model=model))
+        # Keep existing discriminator tags or model names in union errors.
+        tag = next(
+            (item for item in reversed(metadata) if isinstance(item, Tag)),
+            Tag(model.__name__),
+        )
+        choices.append(Annotated[choice, validator, tag])
+    return Union[tuple(choices)]  # noqa: UP007
+
+
+def _normalize_form_model(value: Any, *, model: type[BaseModel]) -> Any:
+    if isinstance(value, dict):
+        # Repeated form values must be interpreted separately by each union branch.
+        form_data = FormData(
+            [
+                (key, item)
+                for key, items in value.items()
+                for item in (items if isinstance(items, list) else [items])
+            ]
+        )
+        normalized = {
+            alias: item
+            for alias, item, _ in _extract_form_items(
+                get_cached_model_fields(model), form_data
+            )
+        }
+        # These cannot come from browser form entries, but a validator can supply them.
+        for key, item in value.items():
+            if item is None or (isinstance(item, list) and not item):
+                normalized[key] = item
+        return normalized
+    return value
+
+
+def _get_form_models(field: ModelField) -> list[type[BaseModel]]:
+    if (
+        not isinstance(field.field_info, params.Form)
+        or field.field_info.embed
+        or _is_json_field(field)
+    ):
+        return []
+    model = _get_model_type(field.field_info.annotation)
+    if model is not None:
+        return [model]
+    return _get_form_union_models(field.field_info.annotation)
+
+
+def _get_form_model(field: ModelField) -> type[BaseModel] | None:
+    models = _get_form_models(field)
+    return models[0] if len(models) == 1 else None
 
 
 def _should_embed_body_fields(fields: list[ModelField]) -> bool:
@@ -1341,6 +1607,13 @@ def _should_embed_body_fields(fields: list[ModelField]) -> bool:
     if len(body_param_names_set) > 1:
         return True
     first_field = fields[0]
+    # Dependencies can use the same parameter name for different form models.
+    if _get_form_models(first_field) and any(
+        not _get_form_models(field)
+        or field.field_info.annotation is not first_field.field_info.annotation
+        for field in fields[1:]
+    ):
+        return True
     # If it explicitly specifies it is embedded, it has to be embedded
     if getattr(first_field.field_info, "embed", None):
         return True
@@ -1349,88 +1622,159 @@ def _should_embed_body_fields(fields: list[ModelField]) -> bool:
     if (
         isinstance(first_field.field_info, params.Form)
         and not lenient_issubclass(first_field.field_info.annotation, BaseModel)
-        and not is_union_of_base_models(first_field.field_info.annotation)
+        and not _get_form_models(first_field)
     ):
         return True
     return False
 
 
+def _extract_form_items(
+    body_fields: list[ModelField],
+    received_body: FormData,
+) -> Iterator[tuple[str, Any, ModelField | None]]:
+    field_aliases: set[str] = set()
+
+    for field in body_fields:
+        for alias, _ in _get_param_aliases(field):
+            field_aliases.add(alias)
+            value = _get_multidict_value(field, received_body, alias=alias)
+            if value is not Undefined:
+                yield alias, value, field
+                # Leave later aliases unchanged for other fields or extra validation.
+                break
+    for key, value in _get_multidict_extras(received_body, field_aliases):
+        yield key, value, None
+
+
+async def _read_file_bytes(file: UploadFile) -> bytes:
+    # Automatic conversion must not consume a file shared with other parameters.
+    position = file.file.tell()
+    try:
+        return await file.read()
+    finally:
+        await file.seek(position)
+
+
 async def _extract_form_body(
     body_fields: list[ModelField],
     received_body: FormData,
-) -> dict[str, Any]:
-    values = {}
+) -> AsyncIterator[tuple[str, Any, ModelField | None]]:
+    for alias, value, field in _extract_form_items(body_fields, received_body):
+        if field is not None and isinstance(field.field_info, params.File):
+            if is_bytes_or_nonable_bytes_annotation(
+                field.field_info.annotation
+            ) and isinstance(value, UploadFile):
+                value = await _read_file_bytes(value)
+            elif is_bytes_sequence_annotation(
+                field.field_info.annotation
+            ) and value_is_sequence(value):
+                assert isinstance(value, sequence_types)
+                results: list[bytes | str] = []
+                for sub_value in value:
+                    if isinstance(sub_value, UploadFile):
+                        results.append(await _read_file_bytes(sub_value))
+                    else:
+                        results.append(sub_value)
+                value = serialize_sequence_value(field=field, value=results)
+        yield alias, value, field
 
-    for field in body_fields:
-        value = _get_multidict_value(field, received_body)
-        field_info = field.field_info
-        if (
-            isinstance(field_info, params.File)
-            and is_bytes_or_nonable_bytes_annotation(field.field_info.annotation)
-            and isinstance(value, UploadFile)
-        ):
-            value = await value.read()
-        elif (
-            is_bytes_sequence_annotation(field.field_info.annotation)
-            and isinstance(field_info, params.File)
-            and value_is_sequence(value)
-        ):
-            # For types
-            assert isinstance(value, sequence_types)
-            results: list[bytes | str] = []
-            for sub_value in value:
-                results.append(await sub_value.read())
-            value = serialize_sequence_value(field=field, value=results)
-        if value is not None:
-            values[get_validation_alias(field)] = value
-    field_aliases = {get_validation_alias(field) for field in body_fields}
-    for key in received_body.keys():
-        if key not in field_aliases:
-            param_values = received_body.getlist(key)
-            if len(param_values) == 1:
-                values[key] = param_values[0]
-            else:
-                values[key] = param_values
-    return values
+
+def _is_form_model_supplied(
+    model: type[BaseModel],
+    received_body: FormData,
+) -> bool:
+    # Check raw keys before empty fields are removed.
+    own_names = {
+        alias
+        for item in get_cached_model_fields(model)
+        for alias, _ in _get_param_aliases(item)
+    }
+    return bool(
+        own_names.intersection(received_body)
+        or (model.model_config.get("extra") in ("allow", "forbid") and received_body)
+    )
+
+
+async def _extract_form_model(
+    field: ModelField,
+    models: list[type[BaseModel]],
+    received_body: FormData,
+) -> Any:
+    if type(None) in get_args(field.field_info.annotation) and not any(
+        _is_form_model_supplied(model, received_body) for model in models
+    ):
+        return Undefined
+    # Union validators normalize each branch from the original form values.
+    model_fields = get_cached_model_fields(models[0]) if len(models) == 1 else []
+    return {
+        alias: item
+        async for alias, item, _ in _extract_form_body(model_fields, received_body)
+    }
 
 
 async def request_body_to_args(
     body_fields: list[ModelField],
-    received_body: dict[str, Any] | FormData | bytes | None,
+    received_body: Any,
     embed_body_fields: bool,
 ) -> tuple[dict[str, Any], list[dict[str, Any]]]:
     values: dict[str, Any] = {}
     errors: list[dict[str, Any]] = []
     assert body_fields, "request_body_to_args() should be called with fields"
-    single_not_embedded_field = len(body_fields) == 1 and not embed_body_fields
+    single_not_embedded_field = (
+        len(body_fields) == 1
+        and not embed_body_fields
+        and not _should_embed_body_fields(body_fields)
+        and not _get_form_models(body_fields[0])
+    )
     first_field = body_fields[0]
     body_to_process = received_body
-
-    fields_to_extract: list[ModelField] = body_fields
-
-    if (
-        single_not_embedded_field
-        and lenient_issubclass(first_field.field_info.annotation, BaseModel)
-        and isinstance(received_body, FormData)
-    ):
-        fields_to_extract = get_cached_model_fields(first_field.field_info.annotation)
+    form_values: dict[str, tuple[str, Any]] = {}
 
     if isinstance(received_body, FormData):
-        body_to_process = await _extract_form_body(fields_to_extract, received_body)
+        fields_to_extract = [
+            field for field in body_fields if not _get_form_models(field)
+        ]
+        body_to_process = {}
+        if fields_to_extract:
+            async for alias, value, field in _extract_form_body(
+                fields_to_extract,
+                received_body,
+            ):
+                body_to_process[alias] = value
+                if field is not None:
+                    # Keep each parameter's selected alias and scalar/list shape.
+                    form_values[field.name] = (alias, value)
 
     if single_not_embedded_field:
         loc: tuple[str, ...] = ("body",)
         v_, errors_ = _validate_value_with_model_field(
-            field=first_field, value=body_to_process, values=values, loc=loc
+            field=first_field,
+            value=body_to_process,
+            values=values,
+            loc=loc,
         )
         return {first_field.name: v_}, errors_
     for field in body_fields:
-        loc = ("body", get_validation_alias(field))
-        value: Any | None = None
-        if body_to_process is not None and not isinstance(body_to_process, bytes):
+        aliases = [alias for alias, _ in _get_param_aliases(field)]
+        loc = ("body", aliases[0])
+        value = Undefined
+        if isinstance(received_body, FormData) and (models := _get_form_models(field)):
+            # Extract each model independently from the original form values.
+            value = await _extract_form_model(field, models, received_body)
+            loc = ("body",)
+        elif isinstance(received_body, FormData):
+            alias, value = form_values.get(field.name, (aliases[0], Undefined))
+            loc = ("body", alias)
+        elif body_to_process is not Undefined and not isinstance(
+            body_to_process, bytes
+        ):
             try:
-                value = body_to_process.get(get_validation_alias(field))
-            # If the received body is a list, not a dict
+                for alias in aliases:
+                    value = body_to_process.get(alias, Undefined)
+                    if value is not Undefined:
+                        loc = ("body", alias)
+                        break
+            # Embedded fields require an object, not a list, scalar, or null.
             except AttributeError:
                 errors.append(get_missing_field_error(loc))
                 continue
@@ -1442,6 +1786,110 @@ async def request_body_to_args(
         else:
             values[field.name] = v_
     return values, errors
+
+
+def _get_form_model_schema(
+    model: type[BaseModel], core_schema: CoreSchema, handler: GetJsonSchemaHandler
+) -> dict[str, Any]:
+    schema = handler(core_schema)
+    model_schema = handler.resolve_ref_schema(schema)
+    properties = model_schema.get("properties", {})
+    required = model_schema.get("required", [])
+    aliases = {}
+    for field in get_cached_model_fields(model):
+        validation_alias = field.field_info.validation_alias
+        schema_name = (
+            validation_alias.choices[0]
+            if isinstance(validation_alias, AliasChoices)
+            else get_validation_alias(field)
+        )
+        names = [alias for alias, _ in _get_param_aliases(field)]
+        if (
+            isinstance(schema_name, str)
+            and schema_name in properties
+            and (
+                names[0] != schema_name or (len(names) > 1 and schema_name in required)
+            )
+        ):
+            aliases[schema_name] = names
+    if not aliases:
+        return schema
+    # Adjust only this form's aliases, leaving shared model schemas intact.
+    model_schema = deepcopy(model_schema)
+    model_schema["properties"] = {
+        aliases.get(name, [name])[0]: value
+        for name, value in model_schema["properties"].items()
+    }
+    model_schema["required"] = []
+    for name in required:
+        names = aliases.get(name, [name])
+        if len(names) == 1:
+            model_schema["required"].append(names[0])
+        else:
+            model_schema.setdefault("allOf", []).append(
+                {"anyOf": [{"required": [name]} for name in names]}
+            )
+    return model_schema
+
+
+def _apply_form_body_schema(
+    body_params: list[ModelField], schema: dict[str, Any]
+) -> None:
+    parameter_schemas = schema.pop("properties")
+    schema.pop("required", None)
+    properties: dict[str, Any] = {}
+    required: list[str] = []
+    conditions: list[dict[str, Any]] = []
+    for index, param in enumerate(body_params):
+        field_schema = parameter_schemas[f"field_{index}"]
+        models = _get_form_models(param)
+        if not models:
+            alias = _get_param_aliases(param)[0][0]
+            if alias in properties:
+                conditions.append({"properties": {alias: field_schema}})
+            else:
+                properties[alias] = field_schema
+            if param.field_info.is_required() and alias not in required:
+                required.append(alias)
+            continue
+
+        field_schema.pop("default", None)
+        if type(None) in get_args(param.field_info.annotation):
+            # A flat form group is omitted through absent fields, not a null body.
+            field_schema["anyOf"] = [
+                choice
+                for choice in field_schema["anyOf"]
+                if choice.get("type") != "null"
+            ]
+            if any(
+                model.model_config.get("extra") in ("allow", "forbid")
+                for model in models
+            ):
+                absent: dict[str, Any] = {"maxProperties": 0}
+            else:
+                names = sorted(
+                    {
+                        alias
+                        for model in models
+                        for item in get_cached_model_fields(model)
+                        for alias, _ in _get_param_aliases(item)
+                    }
+                )
+                absent = (
+                    {"not": {"anyOf": [{"required": [name]} for name in names]}}
+                    if names
+                    else {}
+                )
+            if param.field_info.is_required():
+                conditions.append({"not": absent})
+            else:
+                field_schema = {"anyOf": [absent, field_schema]}
+        conditions.append(field_schema)
+    if properties:
+        schema["properties"] = properties
+    if required:
+        schema["required"] = required
+    schema["allOf"] = conditions
 
 
 def _get_body_field(
@@ -1460,10 +1908,46 @@ def _get_body_field(
     if not body_params:
         return None
     first_param = body_params[0]
-    if not embed_body_fields:
+    has_nullable_form_model = any(
+        _get_form_models(field) and type(None) in get_args(field.field_info.annotation)
+        for field in body_params
+    )
+    if not embed_body_fields and not has_nullable_form_model:
         return first_param
     model_name = "Body_" + name
-    BodyModel = create_body_model(fields=body_params, model_name=model_name)
+    fields = body_params
+    config: ConfigDict | None = None
+    if any(_get_form_models(field) for field in body_params):
+        fields = []
+        for index, field in enumerate(body_params):
+            field_info = copy(field.field_info)
+            if (model := _get_form_model(field)) is not None:
+                model_annotation: Any = model
+                model_annotation = Annotated[
+                    model_annotation,
+                    GetPydanticSchema(
+                        get_pydantic_json_schema=partial(_get_form_model_schema, model)
+                    ),
+                ]
+                field_info.annotation = cast(
+                    Any,
+                    model_annotation
+                    if field_info.annotation is model
+                    else model_annotation | None,
+                )
+            field_info.alias = field_info.validation_alias = f"field_{index}"
+            field_info.serialization_alias = f"field_{index}"
+            field_info.title = field_info.title or field.name.replace("_", " ").title()
+            fields.append(ModelField(name=f"field_{index}", field_info=field_info))
+        config = {"json_schema_extra": partial(_apply_form_body_schema, body_params)}
+    BodyModel = create_body_model(fields=fields, model_name=model_name, config=config)
+    if not embed_body_fields:
+        field_info = copy(first_param.field_info)
+        field_info.annotation = BodyModel
+        # The original form field already carries the validation metadata.
+        field_info.metadata = []
+        field_info.discriminator = None
+        return ModelField(name=first_param.name, field_info=field_info)
     required = any(True for f in body_params if f.field_info.is_required())
     BodyFieldInfo_kwargs: dict[str, Any] = {
         "annotation": BodyModel,
@@ -1478,12 +1962,18 @@ def _get_body_field(
     else:
         BodyFieldInfo = params.Body
 
+    if BodyFieldInfo is not params.File:
         body_param_media_types = [
             f.field_info.media_type
             for f in body_params
-            if isinstance(f.field_info, params.Body)
+            if isinstance(f.field_info, BodyFieldInfo)
         ]
-        if len(set(body_param_media_types)) == 1:
+        if (
+            BodyFieldInfo is params.Form
+            and "multipart/form-data" in body_param_media_types
+        ):
+            BodyFieldInfo_kwargs["media_type"] = "multipart/form-data"
+        elif len(set(body_param_media_types)) == 1:
             BodyFieldInfo_kwargs["media_type"] = body_param_media_types[0]
     final_field = create_model_field(
         name="body",
@@ -1495,4 +1985,40 @@ def _get_body_field(
 
 
 def get_validation_alias(field: ModelField) -> str:
-    return field.alias_for_validation
+    va = getattr(field, "validation_alias", None)
+    return va or field.alias
+
+
+def _get_param_aliases(
+    field: ModelField, *, convert_underscores: bool = False
+) -> list[tuple[str, str]]:
+    """Return (validation alias, request key) pairs in preference order."""
+    alias = get_validation_alias(field)
+    request_alias = alias
+    if convert_underscores and alias == field.name:
+        request_alias = alias.replace("_", "-")
+    validation_alias = field.field_info.validation_alias
+    if isinstance(field.field_info, params.Path) or isinstance(
+        validation_alias, AliasPath
+    ):
+        return [(alias, request_alias)]
+    aliases = [(alias, request_alias)]
+    if isinstance(validation_alias, AliasChoices):
+        if any(isinstance(choice, AliasPath) for choice in validation_alias.choices):
+            return aliases
+        # Explicit choices are literal names, including underscores in headers.
+        aliases = [
+            (choice, choice) for choice in cast(list[str], validation_alias.choices)
+        ]
+    config = field.config or {}
+    if config.get("validate_by_alias") is False or config.get(
+        "validate_by_name", config.get("populate_by_name", False)
+    ):
+        request_name = field.name
+        if convert_underscores:
+            request_name = request_name.replace("_", "-")
+        if config.get("validate_by_alias") is False:
+            return [(field.name, request_name)]
+        if field.name not in [alias for alias, _ in aliases]:
+            aliases.append((field.name, request_name))
+    return aliases

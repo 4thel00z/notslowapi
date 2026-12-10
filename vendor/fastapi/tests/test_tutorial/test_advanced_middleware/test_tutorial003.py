@@ -1,7 +1,7 @@
 from notslowapi.responses import PlainTextResponse
 from notslowapi.testclient import TestClient
 
-from docs_src.advanced_middleware.tutorial003_py310 import app
+from docs_src.advanced_middleware.tutorial003 import app
 
 
 @app.get("/large")

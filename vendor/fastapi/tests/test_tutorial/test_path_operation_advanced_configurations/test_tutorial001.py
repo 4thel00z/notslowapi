@@ -1,7 +1,7 @@
 from inline_snapshot import snapshot
 from notslowapi.testclient import TestClient
 
-from docs_src.path_operation_advanced_configuration.tutorial001_py310 import app
+from docs_src.path_operation_advanced_configuration.tutorial001 import app
 
 client = TestClient(app)
 

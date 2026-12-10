@@ -2,6 +2,7 @@ from collections.abc import Callable
 from typing import Annotated, Any
 
 from annotated_doc import Doc
+from notslowapi import telemetry_hooks
 from notslowapi.starlette.background import BackgroundTasks as StarletteBackgroundTasks
 from typing_extensions import ParamSpec
 
@@ -59,3 +60,8 @@ class BackgroundTasks(StarletteBackgroundTasks):
         [FastAPI docs for Background Tasks](https://fastapi.tiangolo.com/tutorial/background-tasks/).
         """
         return super().add_task(func, *args, **kwargs)
+
+    async def __call__(self) -> None:
+        for task in self.tasks:
+            with telemetry_hooks.operation("background_task", task.func):
+                await task()
