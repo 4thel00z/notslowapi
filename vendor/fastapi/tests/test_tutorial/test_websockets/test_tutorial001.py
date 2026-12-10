@@ -2,7 +2,7 @@ import pytest
 from notslowapi.testclient import TestClient
 from notslowapi.websockets import WebSocketDisconnect
 
-from docs_src.websockets_.tutorial001_py310 import app
+from docs_src.websockets_.tutorial001 import app
 
 client = TestClient(app)
 

@@ -1,6 +1,6 @@
 from notslowapi.testclient import TestClient
 
-from docs_src.response_headers.tutorial001_py310 import app
+from docs_src.response_headers.tutorial001 import app
 
 client = TestClient(app)
 

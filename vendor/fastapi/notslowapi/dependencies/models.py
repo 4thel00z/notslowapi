@@ -6,12 +6,16 @@ from functools import lru_cache, partial
 from typing import Any, Literal
 
 from notslowapi._compat import ModelField
+from notslowapi.concurrency import _DependencyConcurrency
 from notslowapi.security.base import SecurityBase
 from notslowapi.types import DependencyCacheKey
 
 if sys.version_info >= (3, 13):  # pragma: no cover
     from inspect import iscoroutinefunction
 else:  # pragma: no cover
+    # Preserve legacy _is_coroutine marker detection on Python 3.11 and 3.12.
+    # inspect.iscoroutinefunction does not recognize that marker, which affects
+    # whether FastAPI awaits a dependency or runs it in a thread.
     from asyncio import iscoroutinefunction
 
 
@@ -48,7 +52,8 @@ class Dependant:
     parent_oauth_scopes: list[str] | None = None
     use_cache: bool = True
     path: str | None = None
-    scope: Literal["function", "request"] | None = None
+    scope: Literal["function", "request", "lifespan"] | None = None
+    concurrency: _DependencyConcurrency | None = None
     cache_key: DependencyCacheKey | None = field(
         default=None, init=False, repr=False, compare=False
     )
@@ -61,6 +66,7 @@ class Dependant:
     param_plan: Any = field(default=None, init=False, repr=False, compare=False)
     is_leaf: bool | None = field(default=None, init=False, repr=False, compare=False)
     is_simple: bool | None = field(default=None, init=False, repr=False, compare=False)
+    plain_tree: bool | None = field(default=None, init=False, repr=False, compare=False)
 
 
 _UsesScopesCache = dict[int, tuple[Dependant, bool]]
@@ -209,10 +215,13 @@ def _is_async_gen_callable(call: Callable[..., Any] | None) -> bool:
 @lru_cache(maxsize=_CALLABLE_CLASSIFICATION_CACHE_SIZE)
 def _is_coroutine_callable_cached(call_identity: _CallIdentity) -> bool:
     call = call_identity.call
-    if inspect.isroutine(_impartial(call)) and iscoroutinefunction(_impartial(call)):
+    if (
+        inspect.isroutine(_impartial(call)) and iscoroutinefunction(_impartial(call))  # ty: ignore[deprecated]
+    ):
         return True
-    if inspect.isroutine(_unwrapped_call(call)) and iscoroutinefunction(
-        _unwrapped_call(call)
+    if (
+        inspect.isroutine(_unwrapped_call(call))
+        and iscoroutinefunction(_unwrapped_call(call))  # ty: ignore[deprecated]
     ):
         return True
     if inspect.isclass(_unwrapped_call(call)):
@@ -220,16 +229,19 @@ def _is_coroutine_callable_cached(call_identity: _CallIdentity) -> bool:
     dunder_call = getattr(_impartial(call), "__call__", None)  # noqa: B004
     if dunder_call is None:
         return False  # pragma: no cover
-    if iscoroutinefunction(_impartial(dunder_call)) or iscoroutinefunction(
-        _unwrapped_call(dunder_call)
+    if (
+        iscoroutinefunction(_impartial(dunder_call))  # ty: ignore[deprecated]
+        or iscoroutinefunction(_unwrapped_call(dunder_call))  # ty: ignore[deprecated]
     ):
         return True
     dunder_unwrapped_call = getattr(_unwrapped_call(call), "__call__", None)  # noqa: B004
     if dunder_unwrapped_call is None:
         return False  # pragma: no cover
-    return iscoroutinefunction(
+    return iscoroutinefunction(  # ty: ignore[deprecated]
         _impartial(dunder_unwrapped_call)
-    ) or iscoroutinefunction(_unwrapped_call(dunder_unwrapped_call))
+    ) or iscoroutinefunction(  # ty: ignore[deprecated]
+        _unwrapped_call(dunder_unwrapped_call)
+    )
 
 
 def _is_coroutine_callable(call: Callable[..., Any] | None) -> bool:
@@ -291,9 +303,10 @@ def dependant_is_leaf(dependant: Dependant) -> bool:
 def dependant_is_simple(dependant: Dependant) -> bool:
     """Whether the dependant and its whole subtree need only path, query, header and cookie params.
 
-    No body params and none of the request, response, background-tasks or security-scopes
-    parameters anywhere below, so the subtree can be solved without the response,
-    background and body bookkeeping of solve_dependencies.
+    No body params, none of the request, response, background-tasks or security-scopes
+    parameters, no lifespan scope and no concurrency limit anywhere below, so the subtree
+    can be solved without the response, background and body bookkeeping of
+    solve_dependencies.
     """
     simple = dependant.is_simple
     if simple is None:
@@ -305,6 +318,8 @@ def dependant_is_simple(dependant: Dependant) -> bool:
             or dependant.response_param_name
             or dependant.background_tasks_param_name
             or dependant.security_scopes_param_name
+            or dependant.scope == "lifespan"
+            or dependant.concurrency is not None
         ) and all(dependant_is_simple(sub) for sub in dependant.dependencies)
     return simple
 

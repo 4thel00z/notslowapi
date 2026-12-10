@@ -1,7 +1,7 @@
 from inline_snapshot import snapshot
 from notslowapi.testclient import TestClient
 
-from docs_src.events.tutorial003_py310 import (
+from docs_src.events.tutorial003 import (
     app,
     fake_answer_to_everything_ml_model,
     ml_models,

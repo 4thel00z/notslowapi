@@ -53,9 +53,10 @@ def route() -> APIRoute:
 def test_plan_lists_every_location_in_solver_order() -> None:
     dependant = route().dependant
     own = dependant_param_plan(dependant)
-    assert [(s[0], s[2], s[3], s[6]) for s in own.specs] == [
-        ("item_id", "path", False, False),
-        ("q", "query", False, False),
+    assert own.plain
+    assert [(s[0], s[2], s[3]) for s in own.specs] == [
+        ("item_id", "path", False),
+        ("q", "query", False),
     ]
     assert (own.needs_path, own.needs_query, own.needs_headers, own.needs_cookies) == (
         True,
@@ -75,9 +76,8 @@ def test_plan_lists_every_location_in_solver_order() -> None:
     filters_plan = compile_param_plan(
         next(d for d in dependant.dependencies if d.name == "filter_query")
     )
-    assert [(s[0], s[2], s[6]) for s in filters_plan.specs] == [
-        ("filter_query", "query", True)
-    ]
+    assert not filters_plan.plain
+    assert filters_plan.specs == ()
 
 
 def test_headers_cookies_and_model_params_resolve_through_the_plan() -> None:

@@ -8,8 +8,8 @@ from notslowapi.testclient import TestClient
 @pytest.fixture(
     name="client",
     params=[
-        "tutorial001_py310",
-        "tutorial001_an_py310",
+        "tutorial001_non_an",
+        "tutorial001",
     ],
 )
 def get_client(request: pytest.FixtureRequest):

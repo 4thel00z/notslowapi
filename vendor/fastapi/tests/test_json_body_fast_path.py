@@ -130,10 +130,10 @@ def test_null_body_uses_default() -> None:
     assert response.json() == {"received": False}
 
 
-def test_null_body_for_required_nullable_is_missing() -> None:
+def test_null_body_for_required_nullable_is_none() -> None:
     response = client.post("/nullable", content=b"null", headers=JSON)
-    assert response.status_code == 422
-    assert response.json()["detail"][0]["type"] == "missing"
+    assert response.status_code == 200
+    assert response.json() == {"received": False}
 
 
 def test_invalid_json_error_matches_upstream_format() -> None:

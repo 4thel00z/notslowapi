@@ -4,7 +4,7 @@ from annotated_doc import Doc
 from notslowapi.openapi.models import OpenIdConnect as OpenIdConnectModel
 from notslowapi.security.base import SecurityBase
 from notslowapi.starlette.exceptions import HTTPException
-from notslowapi.starlette.requests import Request
+from notslowapi.starlette.requests import HTTPConnection
 from notslowapi.starlette.status import HTTP_401_UNAUTHORIZED
 
 
@@ -84,7 +84,7 @@ class OpenIdConnect(SecurityBase):
             headers={"WWW-Authenticate": "Bearer"},
         )
 
-    async def __call__(self, request: Request) -> str | None:
+    async def __call__(self, request: HTTPConnection) -> str | None:
         authorization = request.headers.get("Authorization")
         if not authorization:
             if self.auto_error:
