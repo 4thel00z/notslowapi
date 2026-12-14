@@ -56,11 +56,22 @@ if TYPE_CHECKING:
 AppType = TypeVar("AppType", bound="FastAPI")
 
 
-def native_telemetry(config: "TelemetryConfig") -> "NativeTelemetry | None":
-    """NativeTelemetry for config, or None when OpenTelemetry is not installed."""
+def native_telemetry(
+    config: "TelemetryConfig", *, required: bool = False
+) -> "NativeTelemetry | None":
+    """NativeTelemetry for config, or None when OpenTelemetry is not installed.
+
+    required is set when the application asked for telemetry. A missing install
+    is then an error instead of a silent no-op.
+    """
     try:
         from notslowapi.telemetry._asgi import NativeTelemetry
     except ImportError:
+        if required:
+            raise ImportError(
+                'OpenTelemetry is not installed. '
+                'Install it with pip install "notslowapi[opentelemetry]"'
+            ) from None
         return None
     return NativeTelemetry(config)
 
@@ -1069,7 +1080,10 @@ class FastAPI(Starlette):
             "exclude": None,
             **(telemetry if telemetry is not None else {}),
         }
-        self._native_telemetry = native_telemetry(self._telemetry)
+        self._native_telemetry = native_telemetry(
+            self._telemetry,
+            required=telemetry is not None or self._telemetry["auto_configure"],
+        )
         self.telemetry_on: bool | None = None
 
         self.user_middleware: list[Middleware] = (
@@ -1125,8 +1139,6 @@ class FastAPI(Starlette):
         )
 
     def build_middleware_stack(self) -> ASGIApp:
-        # Duplicate/override from Starlette to add AsyncExitStackMiddleware
-        # inside of ExceptionMiddleware, inside of custom user middlewares
         debug = self.debug
         error_handler = None
         exception_handlers: dict[Any, ExceptionHandler] = {}
