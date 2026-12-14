@@ -53,7 +53,7 @@ prints `0.2.0`. The vendored Starlette reports its own version:
 python -c "import notslowapi.starlette; print(notslowapi.starlette.__version__)"
 ```
 
-prints `1.6.0`.
+prints `1.7.0`.
 
 ## Next
 

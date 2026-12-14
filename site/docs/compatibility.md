@@ -1,6 +1,6 @@
 # Compatibility
 
-notslowapi 0.2.0 has the same public API as FastAPI 0.141.1. Classes, functions, parameters and behaviors are upstream's; the changes are internal. The check is the upstream test suite with its imports rewritten.
+notslowapi 0.2.0 has the same public API as FastAPI 0.166.0. Classes, functions, parameters and behaviors are upstream's; the changes are internal. The check is the upstream test suite with its imports rewritten.
 
 ## Imports
 
@@ -16,7 +16,7 @@ from notslowapi.testclient import TestClient
 
 ## Starlette
 
-The modified Starlette 1.6.0 ships inside the package:
+The modified Starlette 1.7.0 ships inside the package:
 
 ```python
 from notslowapi.starlette.middleware.base import BaseHTTPMiddleware
@@ -36,12 +36,13 @@ Nothing is installed under the `starlette` name. Code that imports `starlette.*`
 ## Observable differences
 
 - `notslowapi.middleware.asyncexitstack.AsyncExitStackMiddleware` is still importable but is no longer installed, so the scope no longer carries `fastapi_middleware_astack`.
+- OpenTelemetry is optional (`notslowapi[opentelemetry]`). `FastAPI()` imports without it. `FastAPI(telemetry=...)`, or `FASTAPI_OTEL_AUTO_CONFIGURE=true`, raises `ImportError` when the extra is missing. Tracer, meter and logger names are `notslowapi`, and the scope key is `notslowapi.telemetry`.
 - `solve_dependencies` raises `RuntimeError` instead of failing an `assert` when a `yield` dependency runs without an exit stack.
 - A route whose only parameter is one JSON body validates the raw bytes with pydantic-core's JSON validator instead of `json.loads` followed by `validate_python`. Results and errors are identical for ordinary models: anything the JSON validator rejects, and a JSON `null`, is re-run through the upstream path. The one difference is strict models (`ConfigDict(strict=True)` or `Strict[...]`): pydantic's strict JSON mode accepts ISO strings for `datetime`, `date`, `time` and `UUID` fields and integers for `float` fields, where upstream's strict Python mode rejected them with 422, so those requests now succeed.
 
 ## The test suite
 
-The merged suite is FastAPI's tests plus Starlette's under `tests/starlette`: 4,563 pass. Three files are skipped because their packages are not installed here (fastapi-cli, strawberry, the OpenTelemetry SDK). CI runs ruff on both trees and then the suite from `vendor/fastapi`, where the tests expect to find their fixture files:
+The merged suite is FastAPI's tests plus Starlette's under `tests/starlette`. The CI command reports 6,589 passed, 5 skipped, 3 xfailed. fastapi-cli, the GraphQL tutorial, and the OpenTelemetry contrib, Logfire and Sentry cases are left out: those tests patch the PyPI `fastapi` and `starlette` modules, which this repo does not install. CI runs ruff on both trees and then the suite from `vendor/fastapi`, where the tests expect to find their fixture files:
 
 ```console
 uv sync --group test
