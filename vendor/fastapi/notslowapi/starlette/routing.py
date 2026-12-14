@@ -604,12 +604,10 @@ class _DefaultLifespan:
     def __call__(self: _T, app: object) -> _T:
         return self
 
-
 class RoutesGeneration:
     """Counts every RouteList mutation in the process; route caches check it with one comparison."""
 
     value = 0
-
 
 class RouteList(list[BaseRoute]):
     """Route list that counts its own mutations so a router can cache indexes built from it."""
@@ -668,13 +666,11 @@ class RouteList(list[BaseRoute]):
         self.changed()
         return self
 
-
 def literal_prefix(route: BaseRoute) -> str | None:
     """The literal every path matched by a dynamic Route starts with; None when any path may match."""
     if not isinstance(route, Route):
         return None
     return route.path_format.partition("{")[0]
-
 
 def build_route_index(
     routes: Sequence[BaseRoute],

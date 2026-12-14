@@ -389,7 +389,6 @@ def parse_query_string(query: str) -> list[tuple[str, str]]:
         items.append((name, value))
     return items
 
-
 class QueryParams(ImmutableMultiDict[str, str]):
     """
     An immutable multidict.
