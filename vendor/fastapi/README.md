@@ -4,7 +4,7 @@
 
 <p align="center"><strong>FastAPI, minus the slow.</strong></p>
 
-<p align="center">A fork of FastAPI 0.141.1 that does less work per request: the same public API and test suite, with the plain JSON route down from 31.2 to 15.7 µs on uvicorn and 8.1 µs on granian.</p>
+<p align="center">A fork of FastAPI 0.166.0 that does less work per request: the same public API and test suite, with the plain JSON route down from 31.2 to 15.7 µs on uvicorn and 8.1 µs on granian.</p>
 
 <p align="center">
   <a href="https://pypi.org/project/notslowapi"><img src="https://img.shields.io/pypi/v/notslowapi" alt="PyPI version"></a>
@@ -75,7 +75,7 @@ The changes are inside the framework: parameter extraction, the dependency solve
 
 ## Compatibility
 
-notslowapi has the public API of FastAPI 0.141.1: classes, functions, parameters and behaviors are upstream's, and the changes are internal. The check is the upstream test suite with its imports rewritten: 4,563 tests pass, and the three files that need packages this repo does not install (fastapi-cli, strawberry, the OpenTelemetry SDK) are skipped. The modified Starlette 1.6.0 ships inside the package as `notslowapi.starlette` and nothing is installed under the `starlette` name, so code that imports `starlette.*` directly needs upstream Starlette installed and gets upstream behavior for those objects.
+notslowapi has the public API of FastAPI 0.166.0: classes, functions, parameters and behaviors are upstream's, and the changes are internal. The CI command reports 6,589 passed, 5 skipped, 3 xfailed. fastapi-cli, the GraphQL tutorial, and the OpenTelemetry contrib, Logfire and Sentry cases are left out because they patch the PyPI `fastapi` and `starlette` modules. The modified Starlette 1.7.0 ships inside the package as `notslowapi.starlette` and nothing is installed under the `starlette` name, so code that imports `starlette.*` directly needs upstream Starlette installed and gets upstream behavior for those objects.
 
 ```python
 from notslowapi.starlette.middleware.base import BaseHTTPMiddleware
@@ -86,7 +86,7 @@ Two observable differences: `AsyncExitStackMiddleware` is importable but no long
 
 ## Reporting a regression
 
-Open an issue at [github.com/4thel00z/notslowapi/issues](https://github.com/4thel00z/notslowapi/issues) with the notslowapi version, a minimal app, and what FastAPI 0.141.1 does with the same code. For a performance regression, name the machine, Python version and server, and attach `bench/out/results.json` from a before and an after run of the ladder.
+Open an issue at [github.com/4thel00z/notslowapi/issues](https://github.com/4thel00z/notslowapi/issues) with the notslowapi version, a minimal app, and what FastAPI 0.166.0 does with the same code. For a performance regression, name the machine, Python version and server, and attach `bench/out/results.json` from a before and an after run of the ladder.
 
 ## Credits
 

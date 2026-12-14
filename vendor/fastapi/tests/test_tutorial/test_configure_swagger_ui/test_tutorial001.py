@@ -1,6 +1,6 @@
 from notslowapi.testclient import TestClient
 
-from docs_src.configure_swagger_ui.tutorial001_py310 import app
+from docs_src.configure_swagger_ui.tutorial001 import app
 
 client = TestClient(app)
 

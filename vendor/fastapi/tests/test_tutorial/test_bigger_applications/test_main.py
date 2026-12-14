@@ -8,7 +8,7 @@ from notslowapi.testclient import TestClient
 @pytest.fixture(
     name="client",
     params=[
-        "app_an_py310.main",
+        "app.main",
     ],
 )
 def get_client(request: pytest.FixtureRequest):

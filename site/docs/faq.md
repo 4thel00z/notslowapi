@@ -2,7 +2,7 @@
 
 ## Is notslowapi a drop-in replacement for FastAPI?
 
-For code that imports from `fastapi.*`, yes: change the package name to `notslowapi` and the rest stays. The public API is FastAPI 0.141.1's, and the upstream test suite (3,335 tests) plus Starlette's (1,154) pass. Code that imports `starlette.*` directly is the one exception; see the next question and [Compatibility](compatibility.md).
+For code that imports from `fastapi.*`, yes: change the package name to `notslowapi` and the rest stays. The public API is FastAPI 0.166.0's. Code that imports `starlette.*` directly is the one exception; see the next question and [Compatibility](compatibility.md).
 
 ## What about Starlette middleware from PyPI?
 
@@ -14,15 +14,15 @@ The changes cut across FastAPI and Starlette at once: the combined exception lay
 
 ## Will it track FastAPI releases?
 
-notslowapi 0.2.0 is built from FastAPI 0.141.1 and Starlette 1.6.0. The fork is a git subtree of github.com/4thel00z/fastapi with upstream history intact, so upstream releases can be merged and re-measured on the ladder. Releases are built from tags `v*.*.*` and published to PyPI by the release workflow.
+notslowapi 0.2.0 is built from FastAPI 0.166.0 and Starlette 1.7.0. The fork is a git subtree of github.com/4thel00z/fastapi with upstream history intact, so upstream releases can be merged and re-measured on the ladder. Releases are built from tags `v*.*.*` and published to PyPI by the release workflow.
 
 ## Does it work with Pydantic v1?
 
-No. Upstream FastAPI dropped Pydantic v1 in 0.126.0 and `pydantic.v1` in 0.128.0, and notslowapi is built from 0.141.1. The package requires `pydantic>=2.9.0`.
+No. Upstream FastAPI dropped Pydantic v1 in 0.126.0 and `pydantic.v1` in 0.128.0, and notslowapi is built from 0.166.0. The package requires `pydantic>=2.9.0`.
 
 ## How do I report a regression?
 
-Open an issue at [github.com/4thel00z/notslowapi/issues](https://github.com/4thel00z/notslowapi/issues) with the notslowapi version, a minimal app, and what FastAPI 0.141.1 does with the same code. For a performance regression, include the rung or your own app run through `bench.run` before and after:
+Open an issue at [github.com/4thel00z/notslowapi/issues](https://github.com/4thel00z/notslowapi/issues) with the notslowapi version, a minimal app, and what FastAPI 0.166.0 does with the same code. For a performance regression, include the rung or your own app run through `bench.run` before and after:
 
 ```console
 BENCH_ONLY=l3_fastapi_params uv run python -m bench.run

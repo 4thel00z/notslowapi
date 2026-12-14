@@ -7,7 +7,7 @@ import pytest
 from inline_snapshot import snapshot
 from notslowapi.testclient import TestClient
 
-MOD_NAME = "docs_src.debugging.tutorial001_py310"
+MOD_NAME = "docs_src.debugging.tutorial001"
 
 
 @pytest.fixture(name="client")

@@ -31,4 +31,12 @@ jobs:
           --deselect tests/test_fastapi_cli.py::test_fastapi_cli
           --ignore=tests/test_tutorial/test_graphql
           --ignore=tests/starlette/middleware/test_opentelemetry.py
+          --deselect 'tests/test_telemetry/test_background.py::test_background_task_integrations[contrib]'
+          --deselect 'tests/test_telemetry/test_background.py::test_background_task_integrations[logfire]'
+          --deselect 'tests/test_telemetry/test_environment_integrations.py::test_environment_export_with_existing_integrations[sentry-first]'
+          --deselect 'tests/test_telemetry/test_environment_integrations.py::test_environment_export_with_existing_integrations[fastapi-first]'
+          --deselect 'tests/test_telemetry/test_environment_integrations.py::test_environment_export_with_existing_integrations[sentry-classic]'
+          --deselect 'tests/test_telemetry/test_integrations.py::test_current_contrib'
+          --deselect 'tests/test_telemetry/test_integrations.py::test_current_logfire'
+          --deselect 'tests/test_telemetry/test_integrations.py::test_current_sentry'
           -n auto -q -p no:cacheprovider

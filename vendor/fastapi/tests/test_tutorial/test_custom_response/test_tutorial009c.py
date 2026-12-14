@@ -3,7 +3,7 @@ from notslowapi.testclient import TestClient
 
 pytest.importorskip("orjson")
 
-from docs_src.custom_response.tutorial009c_py310 import app
+from docs_src.custom_response.tutorial009c import app
 
 client = TestClient(app)
 
